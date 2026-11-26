@@ -48,8 +48,9 @@ output("buy_y", none, overlay);
 output("buy_on", none, overlay);
 output("sell_y", none, overlay);
 output("sell_on", none, overlay);
-render.shape("buy_mark", { output: "buy_y", shape: "triangle_up", where: "buy_on", color: "@bull_color", location: "below_bar", width: 10 });
-render.shape("sell_mark", { output: "sell_y", shape: "triangle_down", where: "sell_on", color: "@bear_color", location: "above_bar", width: 10 });
+// Glyph-only signal marks; no BUY/SELL text labels.
+render.shape("buy_mark", { output: "buy_y", shape: "char", char: "◭", where: "buy_on", color: "@bull_color", location: "below_bar", width: 10 });
+render.shape("sell_mark", { output: "sell_y", shape: "char", char: "⧨", where: "sell_on", color: "@bear_color", location: "above_bar", width: 10 });
 
 const trend_up_gate = output("trend_up_gate", none, overlay);
 const trend_down_gate = output("trend_down_gate", none, overlay);

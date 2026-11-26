@@ -1,10 +1,16 @@
 //@lang=wrun-ts
-// 3TF ICT pivots structure (simple): wrun port of pinescript/3TF-ICT-pivots/3tf-ict-pivots-sim.pine.
-// Port of the Layer 2 structure reducer (src/smc/pivot_event.py + structure_breaks.py).
+// 3TF ICT pivots structure: wrun port of the Layer 2 structure reducer
+// (py-historical-bar-replayer src/smc/pivot_event.py + structure_breaks.py), drawn in the replayer's chart style.
 // STR: a candle high/low that survives `str_bars` later candles (alternating sides, low first).
-// ITR: compresses confirmed STR extremes. LTR: compresses confirmed ITR extremes.
+// ITR compresses confirmed STR extremes, LTR compresses ITR, XLTR compresses LTR.
 // Relations HH/LH/HL/LL compare each tier pivot to the previous same-side pivot of that tier.
-// Close breaks: one per lane per bar, drawn as a line from the pivot to the break bar (ITR dashed, LTR solid).
+// Pivot label: tier letter (S/I/L/X) plus relation glyph (HH ▽, LH ▼, HL ▲, LL △, seed ·), glyph nearest the bar.
+//   When several shown tiers share one pivot, only the highest tier's label is drawn.
+// Close breaks (ITR/LTR/XLTR lanes, one per lane per bar): solid line from the pivot to the break bar,
+//   blue = structure break (sb, continuation), orange = change of character (choch); width 1/2/3 by tier.
+// ITR confirmation: standard = a lower STR high / higher STR low confirms the previous STR extreme;
+//   fast (default, as the replayer and dashboard) also lets an ITR-lane close break confirm the most extreme opposite STR
+//   confirmed since the last ITR (close above the ITR high -> ITR low, below the ITR low -> ITR high), cascading to LTR/XLTR.
 // State advances only on closed bars (Pine's barstate.isconfirmed): the forming bar (bar.isLast()) is skipped,
 // and the chart evaluates it once more as a closed bar when it closes.
 // HAR-YZ day bands port src/quant/har_yz.py: daily Yang-Zhang log variance, expanding OLS on its 1 / 5 / 22-day means
@@ -14,18 +20,27 @@
 // Pivots run on the chart timeframe (use a 1H chart); the HAR-YZ forecast always comes from 1D candles.
 
 param.choice("mode", ["conservative", "aggressive"], "conservative", { label: "STR break mode" });
-param.int("str_bars", 2, { min: 1, max: 50, label: "STR survival bars" });
-param.bool("show_itr", true, { label: "Show ITR pivots" });
-param.bool("show_ltr", true, { label: "Show LTR pivots" });
-param.bool("show_brk", true, { label: "Show close-break lines" });
-param.bool("show_text", true, { label: "Show HH/LH/HL/LL text" });
-param.color("itr_color", "#546e7a", { label: "ITR color" });
-param.color("ltr_color", "#ef6c00", { label: "LTR color" });
-param.int("itr_size", 8, { min: 6, max: 64, label: "ITR triangle size (px)" });
-param.int("ltr_size", 11, { min: 6, max: 64, label: "LTR triangle size (px)" });
-param.int("itr_text_size", 9, { min: 6, max: 64, label: "ITR text size (px)" });
-param.int("ltr_text_size", 10, { min: 6, max: 64, label: "LTR text size (px)" });
+param.int("str_bars", 1, { min: 1, max: 50, label: "STR survival bars" });
+param.choice("itr_confirmation", ["fast", "standard"], "fast", { label: "ITR confirmation" });
+param.bool("show_str", false, { label: "Show STR pivots", group: "Tiers" });
+param.bool("show_itr", true, { label: "Show ITR pivots", group: "Tiers" });
+param.bool("show_ltr", true, { label: "Show LTR pivots", group: "Tiers" });
+param.bool("show_xltr", true, { label: "Show XLTR pivots", group: "Tiers" });
+param.color("str_color", "#808080", { label: "STR color", group: "Tiers" });
+param.color("itr_color", "#ffb74d", { label: "ITR color", group: "Tiers" });
+param.color("ltr_color", "#26c6da", { label: "LTR color", group: "Tiers" });
+param.color("xltr_color", "#ab47bc", { label: "XLTR color", group: "Tiers" });
+param.int("str_size", 10, { min: 6, max: 64, label: "STR label size (px)", group: "Tiers" });
+param.int("itr_size", 13, { min: 6, max: 64, label: "ITR label size (px)", group: "Tiers" });
+param.int("ltr_size", 17, { min: 6, max: 64, label: "LTR label size (px)", group: "Tiers" });
+param.int("xltr_size", 20, { min: 6, max: 64, label: "XLTR label size (px)", group: "Tiers" });
+param.bool("show_brk", true, { label: "Show close-break lines", group: "Breaks" });
+param.bool("show_brk_code", false, { label: "Show break codes (isb / ichoch ...)", group: "Breaks" });
+param.color("sb_color", "#1a73e8", { label: "Structure break (sb) color", group: "Breaks" });
+param.color("choch_color", "#f29900", { label: "Change of character (choch) color", group: "Breaks" });
 param.bool("show_har", true, { label: "Show HAR-YZ day bands", group: "HAR-YZ" });
+param.bool("show_sd1", true, { label: "Show +-1 SD lines", group: "HAR-YZ" });
+param.bool("show_sd2", true, { label: "Show +-2 SD lines", group: "HAR-YZ" });
 param.int("har_days", 3, { min: 1, max: 20, label: "Days drawn", group: "HAR-YZ" });
 param.time("har_from", "2019-01-01 00:00", { label: "Fit from (Python study data starts 2019-01-02)", group: "HAR-YZ" });
 param.int("har_min", 30, { min: 5, max: 5000, label: "Minimum fit rows", group: "HAR-YZ" });
@@ -46,8 +61,8 @@ handles.label({ text: "piv_text", size: 9 });
 handles.line({ width: 1 });
 
 // ── Handle pools (one id space across kinds; live caps are 1000 per kind, 1500 in total) ──
-const MAX_PIVOTS: i32 = 400; // newest pivots kept; each is a triangle label plus a text label
-const MAX_BREAKS: i32 = 400; // newest close-break lines kept
+const MAX_PIVOTS: i32 = 500; // newest pivot labels kept
+const MAX_BREAKS: i32 = 300; // newest close breaks kept; each is a line plus a code label
 const MAX_HAR_DAYS: i32 = 20; // matches har_days max; five lines per day
 
 function makeLabels(first: i32, count: i32): LabelHandle[] {
@@ -60,28 +75,33 @@ function makeLines(first: i32, count: i32): LineHandle[] {
   for (let i = 0; i < count; i += 1) out.push(draw.line(first + i));
   return out;
 }
-const marks = makeLabels(0, MAX_PIVOTS);
-const tags = makeLabels(MAX_PIVOTS, MAX_PIVOTS);
-const breakLines = makeLines(2 * MAX_PIVOTS, MAX_BREAKS);
-const harLines = makeLines(2 * MAX_PIVOTS + MAX_BREAKS, 5 * MAX_HAR_DAYS);
+const pivotLabels = makeLabels(0, MAX_PIVOTS);
+const breakTags = makeLabels(MAX_PIVOTS, MAX_BREAKS);
+const breakLines = makeLines(MAX_PIVOTS + MAX_BREAKS, MAX_BREAKS);
+const harLines = makeLines(MAX_PIVOTS + 2 * MAX_BREAKS, 5 * MAX_HAR_DAYS);
 let pivotSerial: i32 = 0;
 let breakSerial: i32 = 0;
 let harSerial: i32 = 0;
+// What each pivot label slot currently shows, so a higher tier on the same pivot redraws it in place.
+const slotT = new StaticArray<f64>(MAX_PIVOTS);
+const slotSide = new StaticArray<i32>(MAX_PIVOTS);
+const slotRank = new StaticArray<i32>(MAX_PIVOTS);
 
 // ── Settings, read once ─────────────────────────────────────────────────────
+// Tier rank: 0 = STR, 1 = ITR, 2 = LTR, 3 = XLTR.
+const tierShow = new StaticArray<bool>(4);
+const tierColor = new StaticArray<i32>(4);
+const tierSize = new StaticArray<i32>(4);
 let aggressive = false;
-let strBars: i32 = 2;
-let showItr = true;
-let showLtr = true;
+let strBars: i32 = 1;
+let fastItr = true;
 let showBrk = true;
-let showText = true;
-let itrColor: i32 = 0;
-let ltrColor: i32 = 0;
-let itrSize: i32 = 8;
-let ltrSize: i32 = 11;
-let itrTextSize: i32 = 9;
-let ltrTextSize: i32 = 10;
+let showBrkCode = false;
+let sbColor: i32 = 0;
+let chochColor: i32 = 0;
 let showHar = true;
+let showSd1 = true;
+let showSd2 = true;
 let harDays: i32 = 3;
 let harFrom: f64 = 0.0;
 let harMin: i32 = 30;
@@ -92,21 +112,30 @@ let intraday = true;
 function onStart(): void {
   aggressive = i32(p_mode()) == 1;
   strBars = i32(p_str_bars());
-  showItr = pb_show_itr();
-  showLtr = pb_show_ltr();
+  fastItr = i32(p_itr_confirmation()) == 0;
+  tierShow[0] = pb_show_str();
+  tierShow[1] = pb_show_itr();
+  tierShow[2] = pb_show_ltr();
+  tierShow[3] = pb_show_xltr();
+  tierColor[0] = fromPacked(p_str_color());
+  tierColor[1] = fromPacked(p_itr_color());
+  tierColor[2] = fromPacked(p_ltr_color());
+  tierColor[3] = fromPacked(p_xltr_color());
+  tierSize[0] = i32(p_str_size());
+  tierSize[1] = i32(p_itr_size());
+  tierSize[2] = i32(p_ltr_size());
+  tierSize[3] = i32(p_xltr_size());
   showBrk = pb_show_brk();
-  showText = pb_show_text();
-  itrColor = i32(p_itr_color());
-  ltrColor = i32(p_ltr_color());
-  itrSize = i32(p_itr_size());
-  ltrSize = i32(p_ltr_size());
-  itrTextSize = i32(p_itr_text_size());
-  ltrTextSize = i32(p_ltr_text_size());
+  showBrkCode = pb_show_brk_code();
+  sbColor = fromPacked(p_sb_color());
+  chochColor = fromPacked(p_choch_color());
   showHar = pb_show_har();
+  showSd1 = pb_show_sd1();
+  showSd2 = pb_show_sd2();
   harDays = i32(p_har_days());
   harFrom = p_har_from();
   harMin = i32(p_har_min());
-  harColor = i32(p_har_color());
+  harColor = fromPacked(p_har_color());
   tick = p_market_tick_size();
   intraday = p_chart_interval_sec() < 86400.0;
 }
@@ -125,17 +154,49 @@ function relName(rel: i32): string {
   if (rel == REL_LL) return "LL";
   return "seed";
 }
+function relGlyph(rel: i32): string {
+  if (rel == REL_HH) return "▽";
+  if (rel == REL_LH) return "▼";
+  if (rel == REL_HL) return "▲";
+  if (rel == REL_LL) return "△";
+  return "·";
+}
+function tierLetter(rank: i32): string {
+  if (rank == 1) return "I";
+  if (rank == 2) return "L";
+  if (rank == 3) return "X";
+  return "S";
+}
+function tierName(rank: i32): string {
+  if (rank == 1) return "ITR";
+  if (rank == 2) return "LTR";
+  if (rank == 3) return "XLTR";
+  return "STR";
+}
+function lanePrefix(rank: i32): string {
+  if (rank == 2) return "l";
+  if (rank == 3) return "xl";
+  return "i";
+}
 
 class Level {
   p: f64 = NaN; // NaN = no level yet
-  t: f64 = NaN;
+  t: f64 = NaN; // pivot time
+  ct: f64 = NaN; // confirmation time (the bar the pivot was emitted on)
   rel: i32 = REL_SEED;
   spent: bool = false;
-  assign(p: f64, t: f64, rel: i32): void {
+  assign(p: f64, t: f64, ct: f64, rel: i32): void {
     this.p = p;
     this.t = t;
+    this.ct = ct;
     this.rel = rel;
     this.spent = false;
+  }
+  copyFrom(o: Level): void {
+    this.assign(o.p, o.t, o.ct, o.rel);
+  }
+  clear(): void {
+    this.p = NaN;
   }
 }
 
@@ -148,16 +209,21 @@ const cAge = new StaticArray<i32>(MAX_CAND);
 let cN: i32 = 0;
 
 let lastConfirmedSide: i32 = 1; // genesis seed: low first
-let strHiP: f64 = NaN;
-let strHiT: f64 = NaN;
-let strLoP: f64 = NaN;
-let strLoT: f64 = NaN;
+const strHigh = new Level();
+const strLow = new Level();
 let lastItrSide: i32 = 0;
 const itrHigh = new Level();
 const itrLow = new Level();
 let lastLtrSide: i32 = 0;
 const ltrHigh = new Level();
 const ltrLow = new Level();
+let lastXltrSide: i32 = 0;
+const xltrHigh = new Level();
+const xltrLow = new Level();
+// Fast confirmation: per side, the most extreme STR confirmed at or after the last opposite ITR's confirmation.
+// Copies (not references to strHigh/strLow, which are reassigned in place); NaN price = none.
+const awaitedHigh = new Level();
+const awaitedLow = new Level();
 
 function relationOf(side: i32, price: f64, prev: Level): i32 {
   if (isNaN(prev.p)) return REL_SEED;
@@ -165,9 +231,45 @@ function relationOf(side: i32, price: f64, prev: Level): i32 {
   return price > prev.p ? REL_HL : REL_LL;
 }
 
-function buildTip(isLtr: bool, p: f64, t: f64, rel: i32): void {
+// Slot for a new pivot label: the slot already showing this pivot when the new tier outranks it,
+// -1 when a higher-or-equal tier already shows it, else the next recycled slot.
+function pivotSlot(rank: i32, side: i32, t: f64): i32 {
+  const n = pivotSerial < MAX_PIVOTS ? pivotSerial : MAX_PIVOTS;
+  for (let j: i32 = 1; j <= n; j += 1) {
+    const k = (pivotSerial - j) % MAX_PIVOTS;
+    if (slotT[k] == t && slotSide[k] == side) return slotRank[k] < rank ? k : -1;
+  }
+  const k = pivotSerial % MAX_PIVOTS;
+  pivotSerial += 1;
+  return k;
+}
+
+function drawPivot(rank: i32, side: i32, p: f64, t: f64, rel: i32): void {
+  if (!tierShow[rank]) return;
+  const k = pivotSlot(rank, side, t);
+  if (k < 0) return;
+  slotT[k] = t;
+  slotSide[k] = side;
+  slotRank[k] = rank;
+  const lb = pivotLabels[k];
+  // Recycle the slot: delete first so the new pivot starts from the declared defaults.
+  lb.delete();
   sb_clear();
-  sb_text(isLtr ? "LTR " : "ITR ");
+  if (side == 1) {
+    sb_text(tierLetter(rank));
+    sb_text("\n");
+    sb_text(relGlyph(rel));
+  } else {
+    sb_text(relGlyph(rel));
+    sb_text("\n");
+    sb_text(tierLetter(rank));
+  }
+  lb.set(t, p).text(str_piv_text_sb).style(LabelStyle.Plain)
+    .valign(side == 1 ? VALIGN_BOTTOM : VALIGN_TOP)
+    .size(tierSize[rank]).color(tierColor[rank]);
+  sb_clear();
+  sb_text(tierName(rank));
+  sb_text(" ");
   sb_text(relName(rel));
   sb_text(" ");
   sb_price(p, tick);
@@ -175,55 +277,100 @@ function buildTip(isLtr: bool, p: f64, t: f64, rel: i32): void {
   sb_time(t, "yyyy-MM-dd HH:mm", 0);
   sb_text("\nconfirmed ");
   sb_time(bar.time(), "yyyy-MM-dd HH:mm", 0);
+  lb.tooltip(str_piv_tip_sb);
 }
 
-function drawPivot(isLtr: bool, side: i32, p: f64, t: f64, rel: i32, col: i32): void {
-  const k = pivotSerial % MAX_PIVOTS;
-  pivotSerial += 1;
-  const mark = marks[k];
-  const tag = tags[k];
-  // Recycle the slot: delete first so the new pivot starts from the declared defaults.
-  mark.delete();
-  tag.delete();
-  buildTip(isLtr, p, t, rel);
-  mark.set(t, p).mark().style(LabelStyle.Emblem)
-    .emblem(side == 1 ? Emblem.TriangleDown : Emblem.TriangleUp)
-    .size(isLtr ? ltrSize : itrSize).color(col).emblemColor(col)
-    .tooltip(str_piv_tip_sb);
-  if (!showText) return;
-  // LTR pivots always sit on an earlier ITR pivot; blank lines push the LTR text clear of the ITR text.
-  sb_clear();
-  if (isLtr && side != 1) sb_text("\n\n");
-  sb_text(relName(rel));
-  if (isLtr && side == 1) sb_text("\n\n");
-  tag.set(t, p).text(str_piv_text_sb).style(LabelStyle.Plain)
-    .valign(side == 1 ? VALIGN_BOTTOM : VALIGN_TOP)
-    .size(isLtr ? ltrTextSize : itrTextSize).color(col)
-    .fontWeight(isLtr ? FontWeight.Bold : FontWeight.Normal);
-  buildTip(isLtr, p, t, rel);
-  tag.tooltip(str_piv_tip_sb);
-}
-
-function drawBreak(isLtr: bool, lvl: Level, col: i32): void {
-  const ln = breakLines[breakSerial % MAX_BREAKS];
+// Break code as in structure_breaks._break_code: a high breaks as choch unless it was HH/seed,
+// a low breaks as choch when it was HL/seed.
+function drawBreak(rank: i32, side: i32, lvl: Level): void {
+  const choch = side == 1 ? !(lvl.rel == REL_HH || lvl.rel == REL_SEED) : (lvl.rel == REL_HL || lvl.rel == REL_SEED);
+  const col = choch ? chochColor : sbColor;
+  const k = breakSerial % MAX_BREAKS;
   breakSerial += 1;
+  const ln = breakLines[k];
+  const tag = breakTags[k];
   ln.delete();
-  ln.set(lvl.t, lvl.p, bar.time(), lvl.p).color(col)
-    .style(isLtr ? LineStyle.Solid : LineStyle.Dashed).width(1.0);
+  tag.delete();
+  ln.set(lvl.t, lvl.p, bar.time(), lvl.p).color(col).style(LineStyle.Solid).width(f64(rank));
+  if (!showBrkCode) return;
+  sb_clear();
+  sb_text(lanePrefix(rank));
+  sb_text(choch ? "choch" : "sb");
+  tag.set(bar.time(), lvl.p).text(str_piv_text_sb).style(LabelStyle.Plain)
+    .valign(side == 1 ? VALIGN_BOTTOM : VALIGN_TOP).size(8 + rank).color(col);
 }
 
 // One close break per lane per bar, high checked first; an unbroken-through level stays live.
-function checkLane(isLtr: bool, hi: Level, lo: Level, col: i32, show: bool): void {
+// Returns the break direction: 1 = close above the high, -1 = close below the low, 0 = none.
+function checkLane(rank: i32, hi: Level, lo: Level): i32 {
   const close = bar.close();
+  const show = showBrk && tierShow[rank];
   if (!isNaN(hi.p) && !hi.spent && close > hi.p) {
     hi.spent = true;
-    if (show) drawBreak(isLtr, hi, col);
-    return;
+    if (show) drawBreak(rank, 1, hi);
+    return 1;
   }
   if (!isNaN(lo.p) && !lo.spent && close < lo.p) {
     lo.spent = true;
-    if (show) drawBreak(isLtr, lo, col);
+    if (show) drawBreak(rank, -1, lo);
+    return -1;
   }
+  return 0;
+}
+
+// Accepts an ITR (standard or fast) confirmed on this bar, as pivot_event._accept_itr:
+// relation vs the previous same-side ITR, LTR then XLTR cascade, then the opposite side's awaited reset.
+// A same-side pivot that fails to exceed the previous one confirms that previous one one tier up.
+function acceptItr(side: i32, p: f64, t: f64): void {
+  const ct = bar.time();
+  const itrPrev = side == 1 ? itrHigh : itrLow;
+  const itrRel = relationOf(side, p, itrPrev);
+  drawPivot(1, side, p, t, itrRel);
+  const ltrOk = !isNaN(itrPrev.p) && (side == 1 ? p < itrPrev.p : p > itrPrev.p) && lastLtrSide != side;
+  if (ltrOk) {
+    const ltrPrev = side == 1 ? ltrHigh : ltrLow;
+    const ltrRel = relationOf(side, itrPrev.p, ltrPrev);
+    drawPivot(2, side, itrPrev.p, itrPrev.t, ltrRel);
+    const xltrOk = !isNaN(ltrPrev.p) && (side == 1 ? itrPrev.p < ltrPrev.p : itrPrev.p > ltrPrev.p) && lastXltrSide != side;
+    if (xltrOk) {
+      const xltrPrev = side == 1 ? xltrHigh : xltrLow;
+      const xltrRel = relationOf(side, ltrPrev.p, xltrPrev);
+      drawPivot(3, side, ltrPrev.p, ltrPrev.t, xltrRel);
+      xltrPrev.assign(ltrPrev.p, ltrPrev.t, ct, xltrRel);
+      lastXltrSide = side;
+    }
+    ltrPrev.assign(itrPrev.p, itrPrev.t, ct, ltrRel);
+    lastLtrSide = side;
+  }
+  itrPrev.assign(p, t, ct, itrRel);
+  lastItrSide = side;
+  // The opposite side's wait restarts at this ITR; keep an opposite STR already confirmed on this bar.
+  const oppStr = side == 1 ? strLow : strHigh;
+  const aw = side == 1 ? awaitedLow : awaitedHigh;
+  if (!isNaN(oppStr.p) && oppStr.ct >= ct) aw.copyFrom(oppStr);
+  else aw.clear();
+}
+
+// Records a newly confirmed STR, as pivot_event._remember_str_event.
+function rememberStr(side: i32, p: f64, t: f64, rel: i32): void {
+  const ct = bar.time();
+  const oppItr = side == 1 ? itrLow : itrHigh;
+  if (!isNaN(oppItr.p) && ct >= oppItr.ct) {
+    const aw = side == 1 ? awaitedHigh : awaitedLow;
+    if (isNaN(aw.p) || (side == 1 ? p > aw.p : p < aw.p)) aw.assign(p, t, ct, rel);
+  }
+  (side == 1 ? strHigh : strLow).assign(p, t, ct, rel);
+}
+
+// Fast confirmation on an ITR-lane close break, as pivot_event.confirm_itr_on_break.
+// target: the ITR side to confirm (a break up confirms a low, a break down confirms a high).
+function confirmItrOnBreak(target: i32): void {
+  if (lastItrSide != -target) return;
+  const aw = target == 1 ? awaitedHigh : awaitedLow;
+  const opp = target == 1 ? itrLow : itrHigh;
+  if (isNaN(aw.p) || isNaN(opp.p)) return;
+  if (!(opp.ct <= aw.ct && aw.ct <= bar.time())) return;
+  acceptItr(target, aw.p, aw.t);
 }
 
 function stepStructure(): void {
@@ -263,31 +410,13 @@ function stepStructure(): void {
 
   if (!isNaN(selP)) {
     const side = expected;
-    const prevP = side == 1 ? strHiP : strLoP;
-    const prevT = side == 1 ? strHiT : strLoT;
-    const itrOk = !isNaN(prevP) && (side == 1 ? selP < prevP : selP > prevP) && lastItrSide != side;
-    if (itrOk) {
-      const itrPrev = side == 1 ? itrHigh : itrLow;
-      const itrRel = relationOf(side, prevP, itrPrev);
-      if (showItr) drawPivot(false, side, prevP, prevT, itrRel, itrColor);
-      const ltrOk = !isNaN(itrPrev.p) && (side == 1 ? prevP < itrPrev.p : prevP > itrPrev.p) && lastLtrSide != side;
-      if (ltrOk) {
-        const ltrPrev = side == 1 ? ltrHigh : ltrLow;
-        const ltrRel = relationOf(side, itrPrev.p, ltrPrev);
-        if (showLtr) drawPivot(true, side, itrPrev.p, itrPrev.t, ltrRel, ltrColor);
-        ltrPrev.assign(itrPrev.p, itrPrev.t, ltrRel);
-        lastLtrSide = side;
-      }
-      itrPrev.assign(prevP, prevT, itrRel);
-      lastItrSide = side;
-    }
-    if (side == 1) {
-      strHiP = selP;
-      strHiT = selT;
-    } else {
-      strLoP = selP;
-      strLoT = selT;
-    }
+    const strPrev = side == 1 ? strHigh : strLow;
+    const strRel = relationOf(side, selP, strPrev);
+    drawPivot(0, side, selP, selT, strRel);
+    // Standard confirmation (both modes): this STR failed to exceed the previous same-side STR.
+    const itrOk = !isNaN(strPrev.p) && (side == 1 ? selP < strPrev.p : selP > strPrev.p) && lastItrSide != side;
+    if (itrOk) acceptItr(side, strPrev.p, strPrev.t);
+    rememberStr(side, selP, selT, strRel);
     lastConfirmedSide = side;
   }
 
@@ -302,8 +431,12 @@ function stepStructure(): void {
   cAge[cN] = 0;
   cN += 1;
 
-  checkLane(false, itrHigh, itrLow, itrColor, showBrk && showItr);
-  checkLane(true, ltrHigh, ltrLow, ltrColor, showBrk && showLtr);
+  // All lanes break against the levels as they stood before any fast ITR (as reducer.step);
+  // a fast ITR and its LTR/XLTR cascade are registered afterwards, live from the next bar.
+  const itrBreak = checkLane(1, itrHigh, itrLow);
+  checkLane(2, ltrHigh, ltrLow);
+  checkLane(3, xltrHigh, xltrLow);
+  if (fastItr && itrBreak != 0) confirmItrOnBreak(-itrBreak);
 }
 
 // ── HAR-YZ, one closed daily candle at a time ───────────────────────────────
@@ -449,6 +582,8 @@ function stepHar(): void {
     const ln = harLines[base + k + 2];
     const level = dayOpen * Math.exp(f64(k) * daySigma);
     ln.delete();
+    if ((k == 1 || k == -1) && !showSd1) continue;
+    if ((k == 2 || k == -2) && !showSd2) continue;
     ln.set(dayStart, level, dayEnd, level).color(harColor)
       .style(k == 0 ? LineStyle.Solid : (k == 1 || k == -1) ? LineStyle.Dashed : LineStyle.Dotted)
       .width(k == 0 ? 2.0 : 1.0);

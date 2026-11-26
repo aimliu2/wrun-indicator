@@ -2,6 +2,8 @@
 
 A TradingView Pine v6 overlay indicator. It draws a stepped channel around a CUSUM baseline that is fed by fractionally differentiated price, and marks regime flips with BUY and SELL labels.
 
+The wrun port in `cusum-ffd-filter.ts` uses glyph-only signal markers: **◭** below the bar for a bullish flip and **⧨** above the bar for a bearish flip, using the configured bullish and bearish colours. It does not draw BUY/SELL text. **Display → Show Signals** controls both markers; alerts remain independent. The BUY/SELL label descriptions below refer to the Pine version.
+
 ## Pipeline
 
 ```
